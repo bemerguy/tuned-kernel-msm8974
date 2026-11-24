@@ -1529,6 +1529,7 @@ struct task_struct {
 
 	/* UI/render thread by name, see sched_ui_name(); a full byte, no bitfield */
 	bool is_ui;
+	u8 stune_role;
 	char comm[TASK_COMM_LEN]; /* executable name excluding path
 				     - access with [gs]et_task_comm (which lock
 				       it with task_lock())
@@ -2275,6 +2276,26 @@ extern unsigned int sysctl_sched_min_granularity;
 extern unsigned int sysctl_sched_wakeup_granularity;
 extern unsigned int sysctl_sched_child_runs_first;
 extern unsigned int sysctl_sched_wake_to_idle;
+extern unsigned int sysctl_sched_stune_boost;
+extern atomic64_t stune_preempt_top;
+extern atomic64_t stune_hold_top;
+
+/* background tasks run at 1/16 of their nice weight (no cpu.shares here) */
+#define STUNE_BG_SHIFT	4
+struct ctl_table;
+extern void sched_stune_set_role(struct task_struct *p, u8 role);
+extern int sched_stune_boost_handler(struct ctl_table *table, int write,
+				     void __user *buffer, size_t *lenp,
+				     loff_t *ppos);
+
+enum {
+	STUNE_ROOT = 0,
+	STUNE_TOP_APP,
+	STUNE_FOREGROUND,
+	STUNE_BACKGROUND,
+	STUNE_RT,
+	STUNE_OTHER,
+};
 
 enum sched_tunable_scaling {
 	SCHED_TUNABLESCALING_NONE,
@@ -2611,9 +2632,14 @@ extern void __set_task_comm(struct task_struct *tsk, const char *from, bool exec
 extern bool sched_ui_name(const char *comm);
 static inline bool task_is_ui(const struct task_struct *p)
 {
+	if (p->flags & PF_KTHREAD)
+		return false;
+	if (sysctl_sched_stune_boost && p->stune_role == STUNE_BACKGROUND)
+		return false;
 	return p->is_ui ||
-	       (p->pid == p->tgid && p->static_prio <= DEFAULT_PRIO - 10 &&
-		!(p->flags & PF_KTHREAD));
+	       (p->pid == p->tgid &&
+		(p->static_prio <= DEFAULT_PRIO - 10 ||
+		 (sysctl_sched_stune_boost && p->stune_role == STUNE_TOP_APP)));
 }
 /* jiffies when each CPU last switched to a UI thread (0: never) */
 DECLARE_PER_CPU(unsigned long, sched_ui_last_run);

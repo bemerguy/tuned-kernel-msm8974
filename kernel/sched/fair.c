@@ -87,6 +87,9 @@ unsigned int sysctl_sched_child_runs_first __read_mostly;
  * every round.
  */
 unsigned int __read_mostly sysctl_sched_wake_to_idle = 1;
+unsigned int __read_mostly sysctl_sched_stune_boost = 1;
+atomic64_t stune_preempt_top = ATOMIC64_INIT(0);
+atomic64_t stune_hold_top = ATOMIC64_INIT(0);
 
 /*
  * SCHED_OTHER wake-up granularity.
@@ -3049,6 +3052,19 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	 */
 	if (unlikely(p->policy != SCHED_NORMAL))
 		return;
+
+	if (sysctl_sched_stune_boost && curr->stune_role != p->stune_role) {
+		if (curr->stune_role == STUNE_BACKGROUND) {
+			if (!next_buddy_marked)
+				set_next_buddy(pse);
+			atomic64_inc(&stune_preempt_top);
+			goto preempt;
+		}
+		if (p->stune_role == STUNE_BACKGROUND) {
+			atomic64_inc(&stune_hold_top);
+			return;
+		}
+	}
 
 	find_matching_se(&se, &pse);
 	update_curr(cfs_rq_of(se));

@@ -78,3 +78,9 @@ SUBSYS(bfqio)
 #endif
 
 /* */
+
+#ifdef CONFIG_SCHEDTUNE
+SUBSYS(schedtune)
+#endif
+
+/* */

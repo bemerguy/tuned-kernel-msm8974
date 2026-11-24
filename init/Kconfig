@@ -677,6 +677,13 @@ config CPUSETS_STUB
 	  Exposes /dev/cpuset (cpus, mems, tasks, cgroup.procs) without
 	  changing task cpu affinity or registering hotplug handlers.
 
+config SCHEDTUNE
+	bool "Lightweight schedtune role-tracking cgroup controller"
+	default n
+	help
+	  Exposes /dev/stune and tracks top-app/foreground/background/rt
+	  roles in task_struct for O(1) scheduler and cpufreq decisions.
+
 config PROC_PID_CPUSET
 	bool "Include legacy /proc/<pid>/cpuset file"
 	depends on CPUSETS

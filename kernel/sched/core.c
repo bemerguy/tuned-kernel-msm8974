@@ -171,6 +171,11 @@ bool sched_ui_name(const char *comm)
 	case 'a':
 		return !strcmp(comm, "android.anim") ||
 		       !strcmp(comm, "android.anim.lf");
+	case 'V':
+		return !strcmp(comm, "VizCompositorTh");
+	case 'C':
+		return !strcmp(comm, "Compositor") ||
+		       !strcmp(comm, "Chrome_InProcGp");
 	}
 	return false;
 }
@@ -701,6 +706,16 @@ static void set_load_weight(struct task_struct *p)
 
 	prio = array_index_nospec(prio, 40);
 
+	/*
+	 * No CGROUP_SCHED here (no cpu.shares): the stune background group
+	 * gets its reduced CPU share from the task weight instead.
+	 */
+	if (sysctl_sched_stune_boost && p->stune_role == STUNE_BACKGROUND) {
+		load->weight = scale_load(max(prio_to_weight[prio] >> STUNE_BG_SHIFT, 2));
+		load->inv_weight = 0;
+		return;
+	}
+
 	load->weight = scale_load(prio_to_weight[prio]);
 	load->inv_weight = prio_to_wmult[prio];
 }
@@ -735,6 +750,43 @@ void deactivate_task(struct rq *rq, struct task_struct *p, int flags)
 		rq->nr_uninterruptible++;
 
 	dequeue_task(rq, p, flags);
+}
+
+/* Set the stune role of @p and re-apply its load weight. */
+void sched_stune_set_role(struct task_struct *p, u8 role)
+{
+	unsigned long flags;
+	struct rq *rq;
+	int on_rq;
+
+	rq = task_rq_lock(p, &flags);
+	on_rq = p->on_rq;
+	if (on_rq)
+		dequeue_task(rq, p, 0);
+	p->stune_role = role;
+	if (!task_has_rt_policy(p))
+		set_load_weight(p);
+	if (on_rq)
+		enqueue_task(rq, p, 0);
+	task_rq_unlock(rq, p, &flags);
+}
+
+int sched_stune_boost_handler(struct ctl_table *table, int write,
+			      void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct task_struct *g, *t;
+	int ret = proc_dointvec(table, write, buffer, lenp, ppos);
+
+	if (ret || !write)
+		return ret;
+
+	read_lock(&tasklist_lock);
+	do_each_thread(g, t) {
+		if (t->stune_role == STUNE_BACKGROUND)
+			sched_stune_set_role(t, STUNE_BACKGROUND);
+	} while_each_thread(g, t);
+	read_unlock(&tasklist_lock);
+	return 0;
 }
 
 #ifdef CONFIG_IRQ_TIME_ACCOUNTING
