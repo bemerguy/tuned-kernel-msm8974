@@ -7,7 +7,7 @@
 
 /* */
 
-#ifdef CONFIG_CPUSETS
+#if defined(CONFIG_CPUSETS) || defined(CONFIG_CPUSETS_STUB)
 SUBSYS(cpuset)
 #endif
 

@@ -1097,7 +1097,7 @@ static int parse_cgroupfs_options(char *data, struct cgroup_sb_opts *opts)
 
 	BUG_ON(!mutex_is_locked(&cgroup_mutex));
 
-#ifdef CONFIG_CPUSETS
+#if defined(CONFIG_CPUSETS) || defined(CONFIG_CPUSETS_STUB)
 	mask = ~(1UL << cpuset_subsys_id);
 #endif
 

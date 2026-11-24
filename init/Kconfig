@@ -669,6 +669,14 @@ config CPUSETS
 
 	  Say N if unsure.
 
+config CPUSETS_STUB
+	bool "Lightweight cpuset cgroup stub for homogeneous SMP"
+	depends on !CPUSETS
+	default n
+	help
+	  Exposes /dev/cpuset (cpus, mems, tasks, cgroup.procs) without
+	  changing task cpu affinity or registering hotplug handlers.
+
 config PROC_PID_CPUSET
 	bool "Include legacy /proc/<pid>/cpuset file"
 	depends on CPUSETS
