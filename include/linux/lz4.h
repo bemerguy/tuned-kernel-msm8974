@@ -127,6 +127,8 @@ typedef struct {
 	/* index from which to continue dict update */
 	unsigned int	 nextToUpdate;
 	unsigned int	 compressionLevel;
+	/* read-only pre-indexed static dictionary context */
+	const void	*dictCtx;
 } LZ4HC_CCtx_internal;
 typedef union {
 	size_t table[LZ4_STREAMHCSIZE_SIZET];
@@ -408,6 +410,15 @@ int LZ4_compress_HC(const char *src, char *dst, int srcSize, int dstCapacity,
  */
 int LZ4_compress_HC_dirty(const char *src, char *dst, int srcSize,
 	int dstCapacity, int compressionLevel, void *wrkmem);
+
+/*
+ * LZ4_compress_HC_dirty_dict() - LZ4_compress_HC_dirty() with a read-only
+ * pre-indexed static dictionary (@dictStream initialized via LZ4_loadDictHC).
+ * @dictStream is never modified and may be shared across concurrent streams.
+ */
+int LZ4_compress_HC_dirty_dict(const char *src, char *dst, int srcSize,
+	int dstCapacity, int compressionLevel, void *wrkmem,
+	const LZ4_streamHC_t *dictStream);
 
 /**
  * lz4hc_compress() - For backwards compatibility, see LZ4_compress_HC

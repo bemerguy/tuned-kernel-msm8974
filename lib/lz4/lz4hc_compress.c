@@ -68,6 +68,7 @@ static void LZ4HC_init(LZ4HC_CCtx_internal *hc4, const BYTE *start)
 	hc4->dictBase = start - 64 * KB;
 	hc4->dictLimit = 64 * KB;
 	hc4->lowLimit = 64 * KB;
+	hc4->dictCtx = NULL;
 }
 
 /* Update chains up to ip (excluded) */
@@ -117,49 +118,93 @@ static FORCE_INLINE int LZ4HC_InsertAndFindBestMatch(
 
 	/* HC4 match finder */
 	LZ4HC_Insert(hc4, ip);
-	matchIndex = HashTable[LZ4HC_hashPtr(ip)];
+	{
+		U32 const h = LZ4HC_hashPtr(ip);
 
-	while ((matchIndex >= lowLimit)
-		&& (nbAttempts)) {
-		nbAttempts--;
-		if (matchIndex >= dictLimit) {
-			const BYTE * const match = base + matchIndex;
+		matchIndex = HashTable[h];
 
-			if (*(match + ml) == *(ip + ml)
-				&& (LZ4_read32(match) == LZ4_read32(ip))) {
-				size_t const mlt = LZ4_count(ip + MINMATCH,
-					match + MINMATCH, iLimit) + MINMATCH;
+		while ((matchIndex >= lowLimit)
+			&& (nbAttempts)) {
+			nbAttempts--;
+			if (matchIndex >= dictLimit) {
+				const BYTE * const match = base + matchIndex;
 
-				if (mlt > ml) {
-					ml = mlt;
-					*matchpos = match;
+				if (*(match + ml) == *(ip + ml)
+					&& (LZ4_read32(match) == LZ4_read32(ip))) {
+					size_t const mlt = LZ4_count(ip + MINMATCH,
+						match + MINMATCH, iLimit) + MINMATCH;
+
+					if (mlt > ml) {
+						ml = mlt;
+						*matchpos = match;
+					}
+				}
+			} else {
+				const BYTE * const match = dictBase + matchIndex;
+
+				if (LZ4_read32(match) == LZ4_read32(ip)) {
+					size_t mlt;
+					const BYTE *vLimit = ip
+						+ (dictLimit - matchIndex);
+
+					if (vLimit > iLimit)
+						vLimit = iLimit;
+					mlt = LZ4_count(ip + MINMATCH,
+						match + MINMATCH, vLimit) + MINMATCH;
+					if ((ip + mlt == vLimit)
+						&& (vLimit < iLimit))
+						mlt += LZ4_count(ip + mlt,
+							base + dictLimit,
+							iLimit);
+					if (mlt > ml) {
+						/* virtual matchpos */
+						ml = mlt;
+						*matchpos = base + matchIndex;
+					}
 				}
 			}
-		} else {
-			const BYTE * const match = dictBase + matchIndex;
+			matchIndex -= DELTANEXTU16(matchIndex);
+		}
 
-			if (LZ4_read32(match) == LZ4_read32(ip)) {
-				size_t mlt;
-				const BYTE *vLimit = ip
-					+ (dictLimit - matchIndex);
+		if (nbAttempts && hc4->dictCtx) {
+			const LZ4HC_CCtx_internal * const dctx = hc4->dictCtx;
+			const U32 ipOffset = (U32)(ip - base) - dictLimit;
 
-				if (vLimit > iLimit)
-					vLimit = iLimit;
-				mlt = LZ4_count(ip + MINMATCH,
-					match + MINMATCH, vLimit) + MINMATCH;
-				if ((ip + mlt == vLimit)
-					&& (vLimit < iLimit))
-					mlt += LZ4_count(ip + mlt,
-						base + dictLimit,
-						iLimit);
-				if (mlt > ml) {
-					/* virtual matchpos */
-					ml = mlt;
-					*matchpos = base + matchIndex;
+			if (ipOffset < 64 * KB - 1) {
+				const U32 dEndIdx = (U32)(dctx->end - dctx->base);
+				const U32 minIdx = dEndIdx - (64 * KB - 1) + ipOffset;
+				const U32 dLow = (minIdx > dctx->lowLimit)
+					? minIdx : dctx->lowLimit;
+				const BYTE * const dBase = dctx->base;
+				const U16 * const dChain = dctx->chainTable;
+				const BYTE * const prefixPtr = base + dictLimit;
+				U32 dIdx = dctx->hashTable[h];
+
+				while ((dIdx >= dLow) && (nbAttempts)) {
+					const BYTE * const match = dBase + dIdx;
+
+					nbAttempts--;
+					if (LZ4_read32(match) == LZ4_read32(ip)) {
+						size_t mlt;
+						const BYTE *vLimit = ip + (dEndIdx - dIdx);
+
+						if (vLimit > iLimit)
+							vLimit = iLimit;
+						mlt = LZ4_count(ip + MINMATCH,
+							match + MINMATCH, vLimit) + MINMATCH;
+						if ((ip + mlt == vLimit)
+							&& (vLimit < iLimit))
+							mlt += LZ4_count(ip + mlt,
+								prefixPtr, iLimit);
+						if (mlt > ml) {
+							ml = mlt;
+							*matchpos = prefixPtr - (dEndIdx - dIdx);
+						}
+					}
+					dIdx -= dChain[(U16)dIdx];
 				}
 			}
 		}
-		matchIndex -= DELTANEXTU16(matchIndex);
 	}
 
 	return (int)ml;
@@ -190,70 +235,124 @@ static FORCE_INLINE int LZ4HC_InsertAndGetWiderMatch(
 
 	/* First Match */
 	LZ4HC_Insert(hc4, ip);
-	matchIndex = HashTable[LZ4HC_hashPtr(ip)];
+	{
+		U32 const h = LZ4HC_hashPtr(ip);
 
-	while ((matchIndex >= lowLimit)
-		&& (nbAttempts)) {
-		nbAttempts--;
-		if (matchIndex >= dictLimit) {
-			const BYTE *matchPtr = base + matchIndex;
+		matchIndex = HashTable[h];
 
-			if (*(iLowLimit + longest)
-				== *(matchPtr - delta + longest)) {
+		while ((matchIndex >= lowLimit)
+			&& (nbAttempts)) {
+			nbAttempts--;
+			if (matchIndex >= dictLimit) {
+				const BYTE *matchPtr = base + matchIndex;
+
+				if (*(iLowLimit + longest)
+					== *(matchPtr - delta + longest)) {
+					if (LZ4_read32(matchPtr) == LZ4_read32(ip)) {
+						int mlt = MINMATCH + LZ4_count(
+							ip + MINMATCH,
+							matchPtr + MINMATCH,
+							iHighLimit);
+						int back = 0;
+
+						while ((ip + back > iLowLimit)
+							&& (matchPtr + back > lowPrefixPtr)
+							&& (ip[back - 1] == matchPtr[back - 1]))
+							back--;
+
+						mlt -= back;
+
+						if (mlt > longest) {
+							longest = (int)mlt;
+							*matchpos = matchPtr + back;
+							*startpos = ip + back;
+						}
+					}
+				}
+			} else {
+				const BYTE * const matchPtr = dictBase + matchIndex;
+
 				if (LZ4_read32(matchPtr) == LZ4_read32(ip)) {
-					int mlt = MINMATCH + LZ4_count(
-						ip + MINMATCH,
-						matchPtr + MINMATCH,
-						iHighLimit);
+					size_t mlt;
 					int back = 0;
+					const BYTE *vLimit = ip + (dictLimit - matchIndex);
 
+					if (vLimit > iHighLimit)
+						vLimit = iHighLimit;
+
+					mlt = LZ4_count(ip + MINMATCH,
+						matchPtr + MINMATCH, vLimit) + MINMATCH;
+
+					if ((ip + mlt == vLimit) && (vLimit < iHighLimit))
+						mlt += LZ4_count(ip + mlt, base + dictLimit,
+							iHighLimit);
 					while ((ip + back > iLowLimit)
-						&& (matchPtr + back > lowPrefixPtr)
+						&& (matchIndex + back > lowLimit)
 						&& (ip[back - 1] == matchPtr[back - 1]))
 						back--;
 
 					mlt -= back;
 
-					if (mlt > longest) {
+					if ((int)mlt > longest) {
 						longest = (int)mlt;
-						*matchpos = matchPtr + back;
+						*matchpos = base + matchIndex + back;
 						*startpos = ip + back;
 					}
 				}
 			}
-		} else {
-			const BYTE * const matchPtr = dictBase + matchIndex;
 
-			if (LZ4_read32(matchPtr) == LZ4_read32(ip)) {
-				size_t mlt;
-				int back = 0;
-				const BYTE *vLimit = ip + (dictLimit - matchIndex);
+			matchIndex -= DELTANEXTU16(matchIndex);
+		}
 
-				if (vLimit > iHighLimit)
-					vLimit = iHighLimit;
+		if (nbAttempts && hc4->dictCtx) {
+			const LZ4HC_CCtx_internal * const dctx = hc4->dictCtx;
+			const U32 ipOffset = (U32)(ip - base) - dictLimit;
 
-				mlt = LZ4_count(ip + MINMATCH,
-					matchPtr + MINMATCH, vLimit) + MINMATCH;
+			if (ipOffset < 64 * KB - 1) {
+				const U32 dEndIdx = (U32)(dctx->end - dctx->base);
+				const U32 minIdx = dEndIdx - (64 * KB - 1) + ipOffset;
+				const U32 dLow = (minIdx > dctx->lowLimit)
+					? minIdx : dctx->lowLimit;
+				const BYTE * const dBase = dctx->base;
+				const U16 * const dChain = dctx->chainTable;
+				U32 dIdx = dctx->hashTable[h];
 
-				if ((ip + mlt == vLimit) && (vLimit < iHighLimit))
-					mlt += LZ4_count(ip + mlt, base + dictLimit,
-						iHighLimit);
-				while ((ip + back > iLowLimit)
-					&& (matchIndex + back > lowLimit)
-					&& (ip[back - 1] == matchPtr[back - 1]))
-					back--;
+				while ((dIdx >= dLow) && (nbAttempts)) {
+					const BYTE * const matchPtr = dBase + dIdx;
 
-				mlt -= back;
+					nbAttempts--;
+					if (LZ4_read32(matchPtr) == LZ4_read32(ip)) {
+						size_t mlt;
+						int back = 0;
+						const BYTE *vLimit = ip + (dEndIdx - dIdx);
 
-				if ((int)mlt > longest) {
-					longest = (int)mlt;
-					*matchpos = base + matchIndex + back;
-					*startpos = ip + back;
+						if (vLimit > iHighLimit)
+							vLimit = iHighLimit;
+
+						mlt = LZ4_count(ip + MINMATCH,
+							matchPtr + MINMATCH, vLimit) + MINMATCH;
+
+						if ((ip + mlt == vLimit) && (vLimit < iHighLimit))
+							mlt += LZ4_count(ip + mlt, lowPrefixPtr,
+								iHighLimit);
+
+						while ((ip + back > iLowLimit)
+							&& (dIdx + back > dctx->lowLimit)
+							&& (ip[back - 1] == matchPtr[back - 1]))
+							back--;
+
+						mlt -= back;
+
+						if ((int)mlt > longest) {
+							longest = (int)mlt;
+							*matchpos = lowPrefixPtr - (dEndIdx - (dIdx + back));
+							*startpos = ip + back;
+						}
+					}
+					dIdx -= dChain[(U16)dIdx];
 				}
 			}
 		}
-
-		matchIndex -= DELTANEXTU16(matchIndex);
 	}
 
 	return longest;
@@ -634,8 +733,9 @@ EXPORT_SYMBOL(LZ4_compress_HC);
  * @state must be pointer-aligned, LZ4HC_MEM_COMPRESS bytes, zeroed before the
  * first call and used only through this function.
  */
-int LZ4_compress_HC_dirty(const char *src, char *dst, int srcSize,
-	int dstCapacity, int compressionLevel, void *state)
+int LZ4_compress_HC_dirty_dict(const char *src, char *dst, int srcSize,
+	int dstCapacity, int compressionLevel, void *state,
+	const LZ4_streamHC_t *dictStream)
 {
 	LZ4HC_CCtx_internal *ctx = &((LZ4_streamHC_t *)state)->internal_donotuse;
 	const BYTE *start = (const BYTE *)src;
@@ -659,6 +759,7 @@ int LZ4_compress_HC_dirty(const char *src, char *dst, int srcSize,
 		ctx->dictLimit = offset;
 		ctx->lowLimit = offset;
 	}
+	ctx->dictCtx = dictStream ? &dictStream->internal_donotuse : NULL;
 
 	if (dstCapacity < LZ4_compressBound(srcSize))
 		return LZ4HC_compress_generic(ctx, src, dst,
@@ -666,6 +767,14 @@ int LZ4_compress_HC_dirty(const char *src, char *dst, int srcSize,
 	else
 		return LZ4HC_compress_generic(ctx, src, dst,
 			srcSize, dstCapacity, compressionLevel, noLimit);
+}
+EXPORT_SYMBOL(LZ4_compress_HC_dirty_dict);
+
+int LZ4_compress_HC_dirty(const char *src, char *dst, int srcSize,
+	int dstCapacity, int compressionLevel, void *state)
+{
+	return LZ4_compress_HC_dirty_dict(src, dst, srcSize,
+		dstCapacity, compressionLevel, state, NULL);
 }
 EXPORT_SYMBOL(LZ4_compress_HC_dirty);
 
