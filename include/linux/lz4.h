@@ -400,6 +400,15 @@ int lz4_decompress(const unsigned char *src, size_t *src_len,
 int LZ4_compress_HC(const char *src, char *dst, int srcSize, int dstCapacity,
 	int compressionLevel, void *wrkmem);
 
+/*
+ * LZ4_compress_HC_dirty() - LZ4_compress_HC() for many small independent
+ * blocks: keeps the tables between calls instead of clearing 256 KB each
+ * time. @wrkmem (LZ4HC_MEM_COMPRESS) must be zeroed before the first call
+ * and used only with this function. Same output as LZ4_compress_HC().
+ */
+int LZ4_compress_HC_dirty(const char *src, char *dst, int srcSize,
+	int dstCapacity, int compressionLevel, void *wrkmem);
+
 /**
  * lz4hc_compress() - For backwards compatibility, see LZ4_compress_HC
  * @src: source address of the original data

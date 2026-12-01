@@ -24,3 +24,13 @@ config ZRAM_LZ4_COMPRESS
 	help
 	  This option enables LZ4 compression algorithm support. Compression
 	  algorithm can be changed using `comp_algorithm' device attribute.
+
+config ZRAM_LZ4HC_COMPRESS
+	bool "Enable LZ4HC algorithm support"
+	depends on ZRAM
+	select LZ4HC_COMPRESS
+	select LZ4_DECOMPRESS
+	default n
+	help
+	  LZ4HC: same format and decompression speed as LZ4, better ratio,
+	  slower compression. Level: /sys/module/zram/parameters/lz4hc_level.

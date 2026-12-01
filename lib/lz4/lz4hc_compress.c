@@ -613,6 +613,62 @@ int LZ4_compress_HC(const char *src, char *dst, int srcSize,
 }
 EXPORT_SYMBOL(LZ4_compress_HC);
 
+/*
+ * LZ4_compress_HC_dirty() - one-shot HC compression reusing a dirty state
+ *
+ * LZ4_compress_HC() runs LZ4HC_init() on every call, which memsets the whole
+ * 256 KB hash + chain tables. For small independent blocks (zram compresses
+ * one 4 KB page per call) that memset costs more than the compression itself.
+ *
+ * Instead, like LZ4_resetStreamHC_fast() in lz4 >= 1.9, keep the tables and
+ * place each new block at an index above everything stored so far:
+ * dictLimit = lowLimit = first index of the new block, so every stale
+ * hashTable entry is < lowLimit and is rejected by the match finders before
+ * it is dereferenced. Chain entries are only read for indexes inserted during
+ * the current call, so the chain table needs no reset either. The tables are
+ * fully reset only on first use (base == NULL, state must be zeroed) and when
+ * the index space reaches 1 GB (base never wraps: start - 1 GB stays above 0
+ * for kernel addresses).
+ *
+ * The output is identical to LZ4_compress_HC() for the same input/level.
+ * @state must be pointer-aligned, LZ4HC_MEM_COMPRESS bytes, zeroed before the
+ * first call and used only through this function.
+ */
+int LZ4_compress_HC_dirty(const char *src, char *dst, int srcSize,
+	int dstCapacity, int compressionLevel, void *state)
+{
+	LZ4HC_CCtx_internal *ctx = &((LZ4_streamHC_t *)state)->internal_donotuse;
+	const BYTE *start = (const BYTE *)src;
+	U32 offset;
+
+	if (((size_t)(state)&(sizeof(void *) - 1)) != 0)
+		return 0;
+
+	if (ctx->base == NULL)
+		offset = 0;
+	else
+		offset = (U32)(ctx->end - ctx->base);
+
+	if (offset == 0 || offset > (1U << 30) - (U32)srcSize) {
+		LZ4HC_init(ctx, start);
+	} else {
+		ctx->nextToUpdate = offset;
+		ctx->base = start - offset;
+		ctx->end = start;
+		ctx->dictBase = start - offset;
+		ctx->dictLimit = offset;
+		ctx->lowLimit = offset;
+	}
+
+	if (dstCapacity < LZ4_compressBound(srcSize))
+		return LZ4HC_compress_generic(ctx, src, dst,
+			srcSize, dstCapacity, compressionLevel, limitedOutput);
+	else
+		return LZ4HC_compress_generic(ctx, src, dst,
+			srcSize, dstCapacity, compressionLevel, noLimit);
+}
+EXPORT_SYMBOL(LZ4_compress_HC_dirty);
+
 /**************************************
  *	Streaming Functions
  **************************************/
