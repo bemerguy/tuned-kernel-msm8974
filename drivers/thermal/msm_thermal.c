@@ -294,7 +294,7 @@ static int vbat_protect = 1;
 static int vbat_step_mv = 3300;
 static int vbat_hard_mv = 3150;
 static int vbat_release_mv = 3550;
-static int vbat_release_ms = 20;
+static int vbat_release_ms = 200;
 static int vbat_min_mv = INT_MAX;
 static int vbat_steps_down;
 module_param(vbat_protect, int, 0644);
@@ -3521,7 +3521,7 @@ static int __devinit msm_thermal_dev_probe(struct platform_device *pdev)
 	ret = msm_thermal_init(&data);
 	if (of_find_property(node, "qcom,thermal-vadc", NULL)) {
 		vbat_dev = &pdev->dev;
-		INIT_DELAYED_WORK_DEFERRABLE(&vbat_work, vbat_work_fn);
+		INIT_DELAYED_WORK(&vbat_work, vbat_work_fn);
 		schedule_delayed_work(&vbat_work, msecs_to_jiffies(5000));
 	}
 	msm_thermal_probed = true;
