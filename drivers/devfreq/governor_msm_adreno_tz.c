@@ -34,7 +34,7 @@ static DEFINE_SPINLOCK(tz_lock);
  */
 static unsigned int simple_gpu_active = 1;
 module_param(simple_gpu_active, uint, 0644);
-static unsigned int simple_target_load = 50;
+static unsigned int simple_target_load = 75;
 module_param(simple_target_load, uint, 0644);
 static unsigned int simple_down_delay = 4;
 module_param(simple_down_delay, uint, 0644);
