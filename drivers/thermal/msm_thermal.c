@@ -77,7 +77,6 @@ static int polling_enabled;
 static int rails_cnt;
 static int psm_rails_cnt;
 static int ocr_rail_cnt;
-static int limit_idx;
 static int limit_idx_low;
 static int limit_idx_high;
 static int max_tsens_num;
@@ -136,6 +135,7 @@ struct cpu_info {
 	uint32_t user_min_freq;
 	uint32_t limited_max_freq;
 	uint32_t limited_min_freq;
+	int limit_idx;
 	bool freq_thresh_clear;
 };
 
@@ -989,6 +989,7 @@ static int msm_thermal_get_freq_table(void)
 {
 	int ret = 0;
 	int i = 0;
+	uint32_t cpu;
 
 	table = cpufreq_frequency_get_table(0);
 	if (table == NULL) {
@@ -1006,8 +1007,10 @@ static int msm_thermal_get_freq_table(void)
 //#else
 	limit_idx_low = 0;
 //#endif
-	limit_idx_high = limit_idx = i - 1;
+	limit_idx_high = i - 1;
 	BUG_ON(limit_idx_high <= 0 || limit_idx_high <= limit_idx_low);
+	for_each_possible_cpu(cpu)
+		cpus[cpu].limit_idx = limit_idx_high;
 fail:
 	return ret;
 }
@@ -1477,56 +1480,53 @@ exit:
 	return ret;
 }
 
-static void __ref do_freq_control(long temp)
+static void __ref do_freq_control(int cpu, long temp)
 {
-	uint32_t cpu = 0;
+	int idx = cpus[cpu].limit_idx;
 	uint32_t max_freq = cpus[cpu].limited_max_freq;
 
 	if (temp >= msm_thermal_info.limit_temp_degC) {
-		if (limit_idx == limit_idx_low)
+		if (idx == limit_idx_low)
 			return;
 
-		limit_idx -= msm_thermal_info.bootup_freq_step;
-		if (limit_idx < limit_idx_low)
-			limit_idx = limit_idx_low;
-		max_freq = table[limit_idx].frequency;
+		idx -= msm_thermal_info.bootup_freq_step;
+		if (idx < limit_idx_low)
+			idx = limit_idx_low;
+		max_freq = table[idx].frequency;
 
 #ifdef CONFIG_SEC_PM_DEBUG
-		pr_info("%s: down Limit=%d Temp: %ld\n",
-				KBUILD_MODNAME, limit_idx, temp);
+		pr_info("%s: CPU%d down Limit=%d Temp: %ld\n",
+				KBUILD_MODNAME, cpu, idx, temp);
 #endif
 	} else if (temp < msm_thermal_info.limit_temp_degC -
 		 msm_thermal_info.temp_hysteresis_degC) {
-		if (limit_idx == limit_idx_high)
+		if (idx == limit_idx_high)
 			return;
 
-		limit_idx += msm_thermal_info.bootup_freq_step;
-		if (limit_idx >= limit_idx_high) {
-			limit_idx = limit_idx_high;
+		idx += msm_thermal_info.bootup_freq_step;
+		if (idx >= limit_idx_high) {
+			idx = limit_idx_high;
 			max_freq = UINT_MAX;
 		} else
-			max_freq = table[limit_idx].frequency;
+			max_freq = table[idx].frequency;
 
 #ifdef CONFIG_SEC_PM_DEBUG
-		pr_info("%s: up Limit=%d Temp: %ld\n",
-				KBUILD_MODNAME, limit_idx, temp);
+		pr_info("%s: CPU%d up Limit=%d Temp: %ld\n",
+				KBUILD_MODNAME, cpu, idx, temp);
 #endif
 	}
+
+	cpus[cpu].limit_idx = idx;
 
 	if (max_freq == cpus[cpu].limited_max_freq)
 		return;
 
-	/* Update new limits */
+	/* Update new limit only for this core */
 	get_online_cpus();
-	for_each_possible_cpu(cpu) {
-		if (!(msm_thermal_info.bootup_freq_control_mask & BIT(cpu)))
-			continue;
-		pr_info("Limiting CPU%d max frequency to %u. Temp:%ld\n",
-			cpu, max_freq, temp);
-		cpus[cpu].limited_max_freq = max_freq;
-//		if (max_freq != UINT_MAX)
-			update_cpu_freq(cpu);
-	}
+	pr_info("Limiting CPU%d max frequency to %u. Temp:%ld\n",
+		cpu, max_freq, temp);
+	cpus[cpu].limited_max_freq = max_freq;
+	update_cpu_freq(cpu);
 	put_online_cpus();
 }
 
@@ -1534,16 +1534,9 @@ static void __ref check_temp(struct work_struct *work)
 {
 	static int limit_init;
 	long temp = 0;
-	int ret = 0;
+	int ret = 0, cpu;
 
 	do_therm_reset();
-
-	ret = therm_get_temp(msm_thermal_info.sensor_id, THERM_TSENS_ID, &temp);
-	if (ret) {
-		pr_err("Unable to read TSENS sensor:%d. err:%d\n",
-				msm_thermal_info.sensor_id, ret);
-		goto reschedule;
-	}
 
 	if (!limit_init) {
 		ret = msm_thermal_get_freq_table();
@@ -1553,11 +1546,20 @@ static void __ref check_temp(struct work_struct *work)
 			limit_init = 1;
 	}
 
-/*	do_core_control(temp);
-	do_vdd_restriction();
-	do_psm();
-	do_ocr();*/
-	do_freq_control(temp);
+	for_each_possible_cpu(cpu) {
+		uint32_t sid = msm_thermal_info.sensor_id + cpu;
+
+		if (!(msm_thermal_info.bootup_freq_control_mask & BIT(cpu)))
+			continue;
+
+		ret = therm_get_temp(sid, THERM_TSENS_ID, &temp);
+		if (ret) {
+			pr_err("Unable to read TSENS sensor:%d\n", sid);
+			continue;
+		}
+
+		do_freq_control(cpu, temp);
+	}
 
 reschedule:
 	if (polling_enabled)
@@ -2158,6 +2160,7 @@ static void __ref disable_msm_thermal(void)
 		pr_info("Max frequency reset for CPU%d\n", cpu);
 		cpus[cpu].limited_max_freq = UINT_MAX;
 		cpus[cpu].limited_min_freq = 0;
+		cpus[cpu].limit_idx = limit_idx_high;
 		update_cpu_freq(cpu);
 	}
 	put_online_cpus();
