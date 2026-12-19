@@ -288,6 +288,7 @@ enum ocr_request {
 static struct qpnp_vadc_chip *vbat_vadc;
 static struct device *vbat_dev;
 static struct delayed_work vbat_work;
+static bool msm_thermal_shutting_down;
 static uint32_t vbat_cap = UINT_MAX;
 static unsigned long vbat_last_low;
 static int vbat_protect = 1;
@@ -487,7 +488,8 @@ static void vbat_work_fn(struct work_struct *work)
 	}
 	vbat_set_cap(cap);
 again:
-	schedule_delayed_work(&vbat_work, msecs_to_jiffies(VBAT_POLL_MS));
+	if (likely(!msm_thermal_shutting_down))
+		schedule_delayed_work(&vbat_work, msecs_to_jiffies(VBAT_POLL_MS));
 }
 
 static int update_cpu_min_freq_all(uint32_t min)
@@ -1589,7 +1591,8 @@ static void __ref msm_therm_temp_log(struct work_struct *work)
 		}
 		pr_info("%s", buffer);
 	}
-	schedule_delayed_work(&temp_log_work,
+	if (likely(!msm_thermal_shutting_down))
+		schedule_delayed_work(&temp_log_work,
 				HZ*5); //For every 5 seconds log the temperature values of all the msm thermistors.
 }
 
@@ -3556,6 +3559,16 @@ static int msm_thermal_dev_exit(struct platform_device *inp_dev)
 	return 0;
 }
 
+static void msm_thermal_dev_shutdown(struct platform_device *inp_dev)
+{
+	polling_enabled = 0;
+	msm_thermal_shutting_down = true;
+	cancel_delayed_work_sync(&check_temp_work);
+	if (vbat_dev)
+		cancel_delayed_work_sync(&vbat_work);
+	cancel_delayed_work_sync(&temp_log_work);
+}
+
 static struct of_device_id msm_thermal_match_table[] = {
 	{.compatible = "qcom,msm-thermal"},
 	{},
@@ -3569,6 +3582,7 @@ static struct platform_driver msm_thermal_device_driver = {
 		.of_match_table = msm_thermal_match_table,
 	},
 	.remove = msm_thermal_dev_exit,
+	.shutdown = msm_thermal_dev_shutdown,
 };
 
 int __init msm_thermal_device_init(void)
