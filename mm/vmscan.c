@@ -91,6 +91,11 @@ struct scan_control {
 	/* Can pages be swapped as part of reclaim? */
 	int may_swap;
 
+	/* Trim cold inactive file cache before swapping anon pages */
+	unsigned int cache_trim_mode:1;
+	unsigned int no_cache_trim_mode:1;
+	unsigned int cache_trim_mode_failed:1;
+
 	int order;
 
 	int swappiness;
@@ -1914,6 +1919,8 @@ static void get_scan_count(struct mem_cgroup_zone *mz, struct scan_control *sc,
 	if (!global_reclaim(sc))
 		force_scan = true;
 
+	sc->cache_trim_mode = 0;
+
 	/* If we have no swap space, do not bother scanning anon pages. */
 	if (!sc->may_swap || (get_nr_swap_pages() <= 0)) {
 		noswap = 1;
@@ -1937,6 +1944,26 @@ static void get_scan_count(struct mem_cgroup_zone *mz, struct scan_control *sc,
 			fraction[1] = 0;
 			denominator = 1;
 			goto out;
+		}
+		/*
+		 * If we have plenty of inactive file pages that aren't
+		 * thrashing, trim those first before touching anonymous pages.
+		 */
+		if (!sc->no_cache_trim_mode && sc->priority &&
+		    !inactive_file_is_low(mz)) {
+			unsigned long inactive_file =
+				zone_nr_lru_pages(mz, LRU_INACTIVE_FILE);
+			unsigned long file_act =
+				zone_page_state(mz->zone, WORKINGSET_ACTIVATE);
+
+			if ((inactive_file >> sc->priority) &&
+			    file_act == mz->zone->refaults[1]) {
+				sc->cache_trim_mode = 1;
+				fraction[0] = 0;
+				fraction[1] = 1;
+				denominator = 1;
+				goto out;
+			}
 		}
 	}
 
@@ -2206,6 +2233,8 @@ static void shrink_zone(struct zone *zone, struct scan_control *sc)
 	vmpressure(sc->gfp_mask, sc->target_mem_cgroup,
 		   sc->nr_scanned - nr_scanned,
 		   sc->nr_reclaimed - nr_reclaimed);
+	if (sc->nr_reclaimed == nr_reclaimed && sc->cache_trim_mode)
+		sc->cache_trim_mode_failed = 1;
 }
 
 /* Returns true if compaction should go ahead for a high-order request */
@@ -2379,6 +2408,7 @@ static unsigned long rtcc_do_try_to_free_pages(struct zonelist *zonelist, struct
 	if (global_reclaim(sc))
 		count_vm_event(ALLOCSTALL);
 
+retry:
 	do {
 		sc->nr_scanned = 0;
 		aborted_reclaim = shrink_zones(zonelist, sc);
@@ -2412,6 +2442,13 @@ static unsigned long rtcc_do_try_to_free_pages(struct zonelist *zonelist, struct
 			wait_iff_congested(preferred_zone, BLK_RW_ASYNC, HZ/10);
 		}
 	} while (--sc->priority >= 0);
+
+	if (!sc->nr_reclaimed && !sc->no_cache_trim_mode &&
+	    sc->cache_trim_mode_failed) {
+		sc->no_cache_trim_mode = 1;
+		sc->priority = DEF_PRIORITY;
+		goto retry;
+	}
 
 out:
 	delayacct_freepages_end();
@@ -2525,6 +2562,7 @@ static unsigned long do_try_to_free_pages(struct zonelist *zonelist,
 	if (global_reclaim(sc))
 		count_vm_event(ALLOCSTALL);
 
+retry:
 	do {
 		sc->nr_scanned = 0;
 		aborted_reclaim = shrink_zones(zonelist, sc);
@@ -2586,6 +2624,13 @@ static unsigned long do_try_to_free_pages(struct zonelist *zonelist,
 			wait_iff_congested(preferred_zone, BLK_RW_ASYNC, HZ/10);
 		}
 	} while (--sc->priority >= 0);
+
+	if (!sc->nr_reclaimed && !sc->no_cache_trim_mode &&
+	    sc->cache_trim_mode_failed) {
+		sc->no_cache_trim_mode = 1;
+		sc->priority = DEF_PRIORITY;
+		goto retry;
+	}
 
 out:
 	delayacct_freepages_end();
@@ -2922,6 +2967,7 @@ static unsigned long balance_pgdat(pg_data_t *pgdat, int order,
 	struct shrink_control shrink = {
 		.gfp_mask = sc.gfp_mask,
 	};
+restart:
 	total_scanned = 0;
 	sc.priority = DEF_PRIORITY;
 	sc.nr_reclaimed = 0;
@@ -3148,6 +3194,16 @@ static unsigned long balance_pgdat(pg_data_t *pgdat, int order,
 			sc.priority--;
 	} while (sc.priority >= 1);
 
+	/*
+	 * Restart only if it went through the priority loop all the way,
+	 * but cache_trim_mode didn't work.
+	 */
+	if (!sc.nr_reclaimed && sc.priority < 1 &&
+	    !sc.no_cache_trim_mode && sc.cache_trim_mode_failed) {
+		sc.no_cache_trim_mode = 1;
+		goto restart;
+	}
+
 	if (!sc.nr_reclaimed && unbalanced_zone) {
 		pgdat->kswapd_failures++;
 		order = sc.order = 0;
@@ -3155,6 +3211,14 @@ static unsigned long balance_pgdat(pg_data_t *pgdat, int order,
 		pgdat->kswapd_failures = 0;
 	}
 out:
+	for (i = 0; i < pgdat->nr_zones; i++) {
+		struct zone *zone = pgdat->node_zones + i;
+
+		if (!populated_zone(zone))
+			continue;
+		zone->refaults[1] =
+			zone_page_state(zone, WORKINGSET_ACTIVATE);
+	}
 
 	/*
 	 * If kswapd was reclaiming at a higher order, it has the option of

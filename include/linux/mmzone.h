@@ -432,6 +432,7 @@ struct zone {
 
 	/* Evictions & activations on the inactive file list */
 	atomic_long_t		inactive_age;
+	unsigned long		refaults[2];
 
 	unsigned long		pages_scanned;	   /* since last reclaim */
 	unsigned long		flags;		   /* zone flags, see below */
