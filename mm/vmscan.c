@@ -2900,7 +2900,6 @@ static unsigned long balance_pgdat(pg_data_t *pgdat, int order,
 	struct shrink_control shrink = {
 		.gfp_mask = sc.gfp_mask,
 	};
-loop_again:
 	total_scanned = 0;
 	sc.priority = DEF_PRIORITY;
 	sc.nr_reclaimed = 0;
@@ -2910,7 +2909,9 @@ loop_again:
 	do {
 		unsigned long lru_pages = 0;
 		unsigned long pass_scanned;
+		unsigned long pass_reclaimed = sc.nr_reclaimed;
 		bool pass_shrunk = false;
+		bool raise_priority;
 		int has_under_min_watermark_zone = 0;
 
 		unbalanced_zone = NULL;
@@ -2958,10 +2959,15 @@ loop_again:
 		if (i < 0)
 			goto out;
 
+		sc.nr_to_reclaim = 0;
 		for (i = 0; i <= end_zone; i++) {
 			struct zone *zone = pgdat->node_zones + i;
 
+			if (!populated_zone(zone))
+				continue;
 			lru_pages += zone_reclaimable_pages(zone);
+			sc.nr_to_reclaim += max(high_wmark_pages(zone),
+						(unsigned long)SWAP_CLUSTER_MAX);
 		}
 		pass_scanned = 0;
 
@@ -3085,8 +3091,14 @@ loop_again:
 			sc.nr_reclaimed += reclaim_state->reclaimed_slab;
 		}
 
+		pass_reclaimed = sc.nr_reclaimed - pass_reclaimed;
+
+		if (order && sc.nr_reclaimed >= (2UL << order))
+			order = sc.order = 0;
+
 		if (!unbalanced_zone || (order && pgdat_balanced(pgdat, balanced, *classzone_idx)))
 			break;		/* kswapd: all done */
+
 		/*
 		 * OK, kswapd is getting into trouble.  Take a nap, then take
 		 * another pass across the zones.
@@ -3098,46 +3110,23 @@ loop_again:
 				wait_iff_congested(unbalanced_zone, BLK_RW_ASYNC, HZ/10);
 		}
 
-		/*
-		 * We do this so kswapd doesn't build up large priorities for
-		 * example when it is freeing in parallel with allocators. It
-		 * matches the direct reclaim path behaviour in terms of impact
-		 * on zone->*_priority.
-		 */
-		if (sc.nr_reclaimed >= SWAP_CLUSTER_MAX)
-			break;
-	} while (--sc.priority >= 0);
-out:
-
-	/*
-	 * order-0: All zones must meet high watermark for a balanced node
-	 * high-order: Balanced zones must make up at least 25% of the node
-	 *             for the node to be balanced
-	 */
-	if (unbalanced_zone && (!order || !pgdat_balanced(pgdat, balanced, *classzone_idx))) {
 		cond_resched();
-
-		try_to_freeze();
+		if (freezing(current) || kthread_should_stop())
+			break;
 
 		/*
-		 * Fragmentation may mean that the system cannot be
-		 * rebalanced for high-order allocations in all zones.
-		 * At this point, if nr_reclaimed < SWAP_CLUSTER_MAX,
-		 * it means the zones have been fully scanned and are still
-		 * not balanced. For high-order allocations, there is
-		 * little point trying all over again as kswapd may
-		 * infinite loop.
-		 *
-		 * Instead, recheck all watermarks at order-0 as they
-		 * are the most important. If watermarks are ok, kswapd will go
-		 * back to sleep. High-order users can still perform direct
-		 * reclaim if they wish.
+		 * Only raise scanning priority if not enough pages were
+		 * scanned/reclaimed to meet the watermark target.
 		 */
-		if (sc.nr_reclaimed < SWAP_CLUSTER_MAX)
-			order = sc.order = 0;
+		raise_priority = max(pass_scanned, pass_reclaimed) <
+				 sc.nr_to_reclaim;
+		if (raise_priority || !pass_reclaimed)
+			sc.priority--;
+	} while (sc.priority >= 1);
 
-		goto loop_again;
-	}
+	if (!sc.nr_reclaimed && unbalanced_zone)
+		order = sc.order = 0;
+out:
 
 	/*
 	 * If kswapd was reclaiming at a higher order, it has the option of
