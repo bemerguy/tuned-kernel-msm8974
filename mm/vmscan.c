@@ -2416,8 +2416,16 @@ static unsigned long rtcc_do_try_to_free_pages(struct zonelist *zonelist, struct
 out:
 	delayacct_freepages_end();
 
-	if (sc->nr_reclaimed)
+	if (sc->nr_reclaimed) {
+		if (global_reclaim(sc)) {
+			for_each_zone_zonelist(zone, z, zonelist,
+					gfp_zone(sc->gfp_mask)) {
+				if (zone->zone_pgdat->kswapd_failures)
+					zone->zone_pgdat->kswapd_failures = 0;
+			}
+		}
 		return sc->nr_reclaimed;
+	}
 
 	/*
 	 * As hibernation is going on, kswapd is freezed so that it can't mark
@@ -2582,8 +2590,16 @@ static unsigned long do_try_to_free_pages(struct zonelist *zonelist,
 out:
 	delayacct_freepages_end();
 
-	if (sc->nr_reclaimed)
+	if (sc->nr_reclaimed) {
+		if (global_reclaim(sc)) {
+			for_each_zone_zonelist(zone, z, zonelist,
+					gfp_zone(sc->gfp_mask)) {
+				if (zone->zone_pgdat->kswapd_failures)
+					zone->zone_pgdat->kswapd_failures = 0;
+			}
+		}
 		return sc->nr_reclaimed;
+	}
 
 	/*
 	 * As hibernation is going on, kswapd is freezed so that it can't mark
@@ -2802,12 +2818,18 @@ static bool pgdat_balanced(pg_data_t *pgdat, unsigned long balanced_pages,
 }
 
 /* is kswapd sleeping prematurely? */
+#define MAX_RECLAIM_RETRIES 16
+
 static bool sleeping_prematurely(pg_data_t *pgdat, int order, long remaining,
 					int classzone_idx)
 {
 	int i;
 	unsigned long balanced = 0;
 	bool all_zones_ok = true;
+
+	/* Give up sleeping check if kswapd is hopeless */
+	if (pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES)
+		return false;
 
 	/* If a direct reclaimer woke kswapd within HZ/10, it's premature */
 	if (remaining)
@@ -2956,8 +2978,10 @@ static unsigned long balance_pgdat(pg_data_t *pgdat, int order,
 				zone_clear_flag(zone, ZONE_CONGESTED);
 			}
 		}
-		if (i < 0)
+		if (i < 0) {
+			pgdat->kswapd_failures = 0;
 			goto out;
+		}
 
 		sc.nr_to_reclaim = 0;
 		for (i = 0; i <= end_zone; i++) {
@@ -3124,8 +3148,12 @@ static unsigned long balance_pgdat(pg_data_t *pgdat, int order,
 			sc.priority--;
 	} while (sc.priority >= 1);
 
-	if (!sc.nr_reclaimed && unbalanced_zone)
+	if (!sc.nr_reclaimed && unbalanced_zone) {
+		pgdat->kswapd_failures++;
 		order = sc.order = 0;
+	} else {
+		pgdat->kswapd_failures = 0;
+	}
 out:
 
 	/*
@@ -3350,6 +3378,8 @@ void wakeup_kswapd(struct zone *zone, int order, enum zone_type classzone_idx)
 	if (!cpuset_zone_allowed_hardwall(zone, GFP_KERNEL))
 		return;
 	pgdat = zone->zone_pgdat;
+	if (pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES)
+		return;
 	if (pgdat->kswapd_max_order < order) {
 		pgdat->kswapd_max_order = order;
 		pgdat->classzone_idx = min(pgdat->classzone_idx, classzone_idx);

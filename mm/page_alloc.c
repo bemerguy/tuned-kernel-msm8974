@@ -716,6 +716,9 @@ static void free_pcppages_bulk(struct zone *zone, int count,
 			}
 		} while (--to_free && --batch_free && !list_empty(list));
 	}
+	if (unlikely(zone->zone_pgdat->kswapd_failures) &&
+	    zone_watermark_ok(zone, 0, high_wmark_pages(zone), 0, 0))
+		zone->zone_pgdat->kswapd_failures = 0;
 	spin_unlock(&zone->lock);
 }
 
