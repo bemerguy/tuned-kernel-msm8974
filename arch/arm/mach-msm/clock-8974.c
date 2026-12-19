@@ -11,6 +11,8 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/export.h>
+#include <linux/msm_gfx3d_oc.h>
 #include <linux/init.h>
 #include <linux/err.h>
 #include <linux/ctype.h>
@@ -4443,6 +4445,94 @@ static struct branch_clk oxili_gfx3d_clk = {
 		.depends = &oxilicx_axi_clk.c,
 	},
 };
+
+/*
+ * TUNED: 600 MHz GPU clock.
+ *
+ * gfx3d_clk_src is an RPM resource: the RPM picks the PLL and divider from
+ * its own table, which ends at 578 MHz (PLL 1156 MHz / 2), so a 600 MHz
+ * request is silently run at 578 MHz.  GPLL0 is a fixed 600 MHz and is one
+ * of the gfx3d RCG's inputs (mux source 5, same as every other MMSS RCG), so
+ * after the RPM has been asked for 578 MHz (this also keeps its voltage vote)
+ * the RCG is pointed at GPLL0 directly.  To leave GPLL0 the driver asks the
+ * RPM for a different rate, which makes the RPM re-program the RCG itself.
+ */
+#define GFX3D_CFG_RCGR		0x4004
+#define GFX3D_CFG_SRC_MASK	0x0700
+#define GFX3D_CFG_DIV_MASK	0x001f
+#define GFX3D_CFG_MODE_MASK	0x3000
+#define GFX3D_GPLL0_SRC_SEL	5
+
+static bool gfx3d_gpll0_active;
+
+static int gfx3d_rcg_set_cfg(u32 cfg)
+{
+	int count = 1000;
+
+	writel_relaxed(cfg, MMSS_REG_BASE(GFX3D_CFG_RCGR));
+	mb();
+	writel_relaxed(readl_relaxed(MMSS_REG_BASE(GFX3D_CMD_RCGR)) | BIT(0),
+			MMSS_REG_BASE(GFX3D_CMD_RCGR));
+	mb();
+	while (readl_relaxed(MMSS_REG_BASE(GFX3D_CMD_RCGR)) & BIT(0)) {
+		if (--count == 0)
+			return -ETIMEDOUT;
+		udelay(1);
+	}
+	return 0;
+}
+
+/*
+ * on=true:  point the RCG at GPLL0 (call with the gfx3d branch running).
+ * on=false: only drop the GPLL0 vote.  The RCG is NOT written: the caller
+ *           must already have made the RPM re-program it by asking for a
+ *           different rate, because writing the RPM's old configuration back
+ *           by hand timed out (-110) once the RPM had stopped its PLL.
+ * Called with the KGSL device mutex held; may sleep.
+ */
+int msm_gfx3d_gpll0_override(bool on)
+{
+	u32 cfg;
+	int rc;
+
+	if (on == gfx3d_gpll0_active)
+		return 0;
+
+	if (!on) {
+		gfx3d_gpll0_active = false;
+		clk_disable_unprepare(&gpll0_clk_src.c);
+		return 0;
+	}
+
+	cfg = readl_relaxed(MMSS_REG_BASE(GFX3D_CFG_RCGR));
+	/* only take over a plain (no M/N counter) configuration */
+	if (cfg & GFX3D_CFG_MODE_MASK)
+		return -EINVAL;
+
+	rc = clk_prepare_enable(&gpll0_clk_src.c);
+	if (rc)
+		return rc;
+
+	cfg &= ~(GFX3D_CFG_SRC_MASK | GFX3D_CFG_DIV_MASK);
+	cfg |= GFX3D_GPLL0_SRC_SEL << 8;
+	rc = gfx3d_rcg_set_cfg(cfg);
+	if (rc) {
+		pr_err("gfx3d: switching RCG to GPLL0 failed (%d)\n", rc);
+		/* GPLL0 stays voted and flagged active, so the caller makes the
+		 * RPM re-program the RCG and then drops the vote. */
+		gfx3d_gpll0_active = true;
+		return rc;
+	}
+	gfx3d_gpll0_active = true;
+	return 0;
+}
+EXPORT_SYMBOL(msm_gfx3d_gpll0_override);
+
+bool msm_gfx3d_gpll0_is_active(void)
+{
+	return gfx3d_gpll0_active;
+}
+EXPORT_SYMBOL(msm_gfx3d_gpll0_is_active);
 
 static struct branch_clk oxilicx_ahb_clk = {
 	.cbcr_reg = OXILICX_AHB_CBCR,

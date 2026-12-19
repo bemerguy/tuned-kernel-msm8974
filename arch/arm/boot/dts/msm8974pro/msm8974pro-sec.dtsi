@@ -1699,9 +1699,9 @@
 	qcom,chipid = <0x03030002>;
 	qcom,msm-bus,num-cases = <18>;
 //	qcom,bus-control;
-	qcom,initial-pwrlevel = <3>;
+	qcom,initial-pwrlevel = <4>;
 	/* don't run UI below 320 MHz: lower levels miss vsync while scrolling */
-	qcom,min-pwrlevel = <3>;
+	qcom,min-pwrlevel = <4>;
 
 	/* Updated bus bandwidth requirements */
 	qcom,msm-bus,vectors-KBps =
@@ -1743,9 +1743,10 @@
 		<26 512 0 8528000>, <89 604 0 10192000>;
 
        /*
-        * 578 MHz is the maximum: the GPU clock is an RPM resource and the
-        * RPM firmware runs 600/657.5/700 MHz requests at 578 MHz (measured
-        * with the oxili_gfx3d_clk debug counter and a GPU-bound benchmark).
+        * The RPM stops at 578 MHz and runs 600+ MHz requests at 578 MHz
+        * (measured with the oxili_gfx3d_clk debug counter).  The 600 MHz
+        * level is therefore not an RPM request: kgsl asks for 578 MHz and
+        * then points the RCG at GPLL0 (msm_gfx3d_gpll0_override()).
         */
        qcom,gpu-pwrlevels {
                #address-cells = <1>;
@@ -1755,48 +1756,55 @@
 
                qcom,gpu-pwrlevel@0 {
                        reg = <0>;
-                       qcom,gpu-freq = <578000000>;
+                       qcom,gpu-freq = <600000000>;
                        qcom,bus-freq = <14>;
                        qcom,io-fraction = <33>;
                };
 
                qcom,gpu-pwrlevel@1 {
                        reg = <1>;
+                       qcom,gpu-freq = <578000000>;
+                       qcom,bus-freq = <14>;
+                       qcom,io-fraction = <33>;
+               };
+
+               qcom,gpu-pwrlevel@2 {
+                       reg = <2>;
                         qcom,gpu-freq = <462400000>;
                        qcom,bus-freq = <11>;
                        qcom,io-fraction = <66>;
                };
 
-               qcom,gpu-pwrlevel@2 {
-                       reg = <2>;
+               qcom,gpu-pwrlevel@3 {
+                       reg = <3>;
                        qcom,gpu-freq = <389000000>;
                        qcom,bus-freq = <8>;
                        qcom,io-fraction = <66>;
                };
 
-               qcom,gpu-pwrlevel@3 {
-                       reg = <3>;
+               qcom,gpu-pwrlevel@4 {
+                       reg = <4>;
                        qcom,gpu-freq = <320000000>;
                        qcom,bus-freq = <5>;
                        qcom,io-fraction = <100>;
                };
 
-                qcom,gpu-pwrlevel@4 {
-                       reg = <4>;
-                       qcom,gpu-freq = <266000000>;
-                       qcom,bus-freq = <1>;
-                       qcom,io-fraction = <100>;
-               };
-
                 qcom,gpu-pwrlevel@5 {
                        reg = <5>;
-                       qcom,gpu-freq = <133000000>;
+                       qcom,gpu-freq = <266000000>;
                        qcom,bus-freq = <1>;
                        qcom,io-fraction = <100>;
                };
 
                 qcom,gpu-pwrlevel@6 {
                        reg = <6>;
+                       qcom,gpu-freq = <133000000>;
+                       qcom,bus-freq = <1>;
+                       qcom,io-fraction = <100>;
+               };
+
+                qcom,gpu-pwrlevel@7 {
+                       reg = <7>;
                        qcom,gpu-freq = <27000000>;
                        qcom,bus-freq = <1>;
                        qcom,io-fraction = <100>;

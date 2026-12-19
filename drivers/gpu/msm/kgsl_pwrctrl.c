@@ -20,6 +20,7 @@
 #include <mach/msm_bus_board.h>
 #include <linux/ktime.h>
 #include <linux/delay.h>
+#include <linux/msm_gfx3d_oc.h>
 
 #include "kgsl.h"
 #include "kgsl_pwrscale.h"
@@ -149,6 +150,39 @@ void kgsl_pwrctrl_buslevel_update(struct kgsl_device *device,
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_buslevel_update);
 
+/*
+ * 600 MHz is not something the RPM can do (it stops at 578 MHz), so a 600 MHz
+ * level asks the RPM for 578 MHz and then switches the RCG to GPLL0.  To leave
+ * it, the RPM is asked for a different rate (via 462.4 MHz when the target is
+ * 578 MHz itself) so that it re-programs the RCG, and only then is GPLL0
+ * released.  The RCG registers are never written back by hand.
+ */
+#define KGSL_GPLL0_FREQ		600000000
+#define KGSL_RPM_MAX_FREQ	578000000
+#define KGSL_RPM_BOUNCE_FREQ	462400000
+
+static void kgsl_pwrctrl_set_gpuclk(struct kgsl_pwrctrl *pwr,
+				unsigned int freq, bool clk_on)
+{
+	if (msm_gfx3d_gpll0_is_active()) {
+		if (freq == KGSL_GPLL0_FREQ)
+			return;
+		if (freq == KGSL_RPM_MAX_FREQ)
+			clk_set_rate(pwr->grp_clks[0], KGSL_RPM_BOUNCE_FREQ);
+		clk_set_rate(pwr->grp_clks[0], freq);
+		msm_gfx3d_gpll0_override(false);
+		return;
+	}
+
+	if (freq == KGSL_GPLL0_FREQ) {
+		clk_set_rate(pwr->grp_clks[0], KGSL_RPM_MAX_FREQ);
+		if (clk_on)
+			msm_gfx3d_gpll0_override(true);
+	} else {
+		clk_set_rate(pwr->grp_clks[0], freq);
+	}
+}
+
 void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 				unsigned int new_level)
 {
@@ -203,8 +237,8 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 		while (level != new_level) {
 			level += delta;
 
-			clk_set_rate(pwr->grp_clks[0],
-				pwr->pwrlevels[level].gpu_freq);
+			kgsl_pwrctrl_set_gpuclk(pwr, pwr->pwrlevels[level].gpu_freq,
+				test_bit(KGSL_PWRFLAGS_CLK_ON, &pwr->power_flags));
 		}
 	}
 
@@ -904,9 +938,9 @@ void kgsl_pwrctrl_clk(struct kgsl_device *device, int state,
 				for (i = KGSL_MAX_CLKS - 1; i > 0; i--)
 					if (pwr->grp_clks[i])
 						clk_unprepare(pwr->grp_clks[i]);
-				clk_set_rate(pwr->grp_clks[0],
+				kgsl_pwrctrl_set_gpuclk(pwr,
 					pwr->pwrlevels[pwr->num_pwrlevels - 1].
-					gpu_freq);
+					gpu_freq, false);
 			}
 			kgsl_pwrctrl_busy_time(device, true);
 		} else if (requested_state == KGSL_STATE_SLEEP) {
@@ -915,9 +949,9 @@ void kgsl_pwrctrl_clk(struct kgsl_device *device, int state,
 				if (pwr->grp_clks[i])
 					clk_unprepare(pwr->grp_clks[i]);
 			if ((pwr->pwrlevels[0].gpu_freq > 0))
-				clk_set_rate(pwr->grp_clks[0],
+				kgsl_pwrctrl_set_gpuclk(pwr,
 					pwr->pwrlevels[pwr->num_pwrlevels - 1].
-					gpu_freq);
+					gpu_freq, false);
 		}
 	} else if (state == KGSL_PWRFLAGS_ON) {
 		if (!test_and_set_bit(KGSL_PWRFLAGS_CLK_ON,
@@ -926,10 +960,10 @@ void kgsl_pwrctrl_clk(struct kgsl_device *device, int state,
 			/* High latency clock maintenance. */
 			if (device->state != KGSL_STATE_NAP) {
 				if (pwr->pwrlevels[0].gpu_freq > 0)
-					clk_set_rate(pwr->grp_clks[0],
+					kgsl_pwrctrl_set_gpuclk(pwr,
 						pwr->pwrlevels
 						[pwr->active_pwrlevel].
-						gpu_freq);
+						gpu_freq, false);
 				for (i = KGSL_MAX_CLKS - 1; i > 0; i--)
 					if (pwr->grp_clks[i])
 						clk_prepare(pwr->grp_clks[i]);
@@ -939,6 +973,13 @@ void kgsl_pwrctrl_clk(struct kgsl_device *device, int state,
 			for (i = KGSL_MAX_CLKS - 1; i > 0; i--)
 				if (pwr->grp_clks[i])
 					clk_enable(pwr->grp_clks[i]);
+			/* the RCG can only be switched while its branch runs */
+			if (pwr->pwrlevels[pwr->active_pwrlevel].gpu_freq ==
+							KGSL_GPLL0_FREQ)
+				msm_gfx3d_gpll0_override(true);
+			else if (msm_gfx3d_gpll0_is_active())
+				kgsl_pwrctrl_set_gpuclk(pwr, pwr->pwrlevels
+					[pwr->active_pwrlevel].gpu_freq, true);
 			kgsl_pwrctrl_busy_time(device, false);
 		}
 	}
@@ -1098,8 +1139,8 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	}
 	/* Do not set_rate for targets in sync with AXI */
 	if (pwr->pwrlevels[0].gpu_freq > 0)
-		clk_set_rate(pwr->grp_clks[0], pwr->
-				pwrlevels[pwr->num_pwrlevels - 1].gpu_freq);
+		kgsl_pwrctrl_set_gpuclk(pwr, pwr->
+			pwrlevels[pwr->num_pwrlevels - 1].gpu_freq, false);
 
 	pwr->gpu_reg = regulator_get(&pdev->dev, "vdd");
 	if (IS_ERR(pwr->gpu_reg))
