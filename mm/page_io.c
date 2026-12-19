@@ -145,6 +145,7 @@ int __swap_writepage(struct page *page, struct writeback_control *wbc,
 int swap_writepage(struct page *page, struct writeback_control *wbc)
 {
 	int ret = 0;
+	struct swap_info_struct *sis;
 
 	if (try_to_free_swap(page)) {
 		unlock_page(page);
@@ -155,6 +156,21 @@ int swap_writepage(struct page *page, struct writeback_control *wbc)
 		unlock_page(page);
 		end_page_writeback(page);
 		goto out;
+	}
+	sis = page_swap_info(page);
+	if ((sis->flags & SWP_BLKDEV) && sis->bdev->bd_disk->fops->rw_page) {
+		struct block_device *bdev;
+		sector_t sector = map_swap_page(page, &bdev) << (PAGE_SHIFT - 9);
+
+		ret = sis->bdev->bd_disk->fops->rw_page(bdev,
+				sector + get_start_sect(bdev), page, WRITE);
+		if (!ret) {
+			count_vm_event(PSWPOUT);
+			set_page_writeback(page);
+			unlock_page(page);
+			end_page_writeback(page);
+			goto out;
+		}
 	}
 	ret = __swap_writepage(page, wbc, end_swap_bio_write);
 out:
@@ -187,6 +203,7 @@ out:
 int swap_readpage(struct page *page)
 {
 	struct bio *bio;
+	struct swap_info_struct *sis;
 	int ret = 0;
 
 	VM_BUG_ON(!PageLocked(page));
@@ -195,6 +212,35 @@ int swap_readpage(struct page *page)
 		SetPageUptodate(page);
 		unlock_page(page);
 		goto out;
+	}
+	if (likely(PageSwapCache(page))) {
+		sis = page_swap_info(page);
+		if ((sis->flags & SWP_BLKDEV) &&
+		    sis->bdev->bd_disk->fops->rw_page) {
+			struct block_device *bdev;
+			sector_t sector =
+				map_swap_page(page, &bdev) << (PAGE_SHIFT - 9);
+
+			ret = sis->bdev->bd_disk->fops->rw_page(bdev,
+				sector + get_start_sect(bdev), page, READ);
+			if (!ret) {
+				struct gendisk *disk = sis->bdev->bd_disk;
+
+				count_vm_event(PSWPIN);
+				SetPageUptodate(page);
+				if (disk->fops->swap_slot_free_notify) {
+					swp_entry_t entry = {
+						.val = page_private(page),
+					};
+
+					SetPageDirty(page);
+					disk->fops->swap_slot_free_notify(
+						sis->bdev, swp_offset(entry));
+				}
+				unlock_page(page);
+				goto out;
+			}
+		}
 	}
 	bio = get_swap_bio(GFP_KERNEL, page, end_swap_bio_read);
 	if (bio == NULL) {
