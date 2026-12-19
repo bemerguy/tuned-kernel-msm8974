@@ -135,7 +135,8 @@ static int lowmem_shrink(void)
 			continue;
 
 
-		if ((oom_score >= min_score_adj) && (tki < 32)) {
+		if ((oom_score >= min_score_adj) &&
+		    (tki < (int)ARRAY_SIZE(tokill) - 1)) {
 				tki++;
 				tokill[tki] = p;
 		}
