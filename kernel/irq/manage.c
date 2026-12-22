@@ -814,10 +814,11 @@ static void wake_threads_waitq(struct irq_desc *desc)
  */
 static int irq_thread(void *data)
 {
-	static const struct sched_param param = {
-		.sched_priority = MAX_USER_RT_PRIO/2,
-	};
 	struct irqaction *action = data;
+	struct sched_param param = {
+		.sched_priority = (action->flags & IRQF_HIGHPRI) ?
+				  MAX_USER_RT_PRIO - 1 : MAX_USER_RT_PRIO / 2,
+	};
 	struct irq_desc *desc = irq_to_desc(action->irq);
 	irqreturn_t (*handler_fn)(struct irq_desc *desc,
 			struct irqaction *action);
@@ -827,6 +828,9 @@ static int irq_thread(void *data)
 		handler_fn = irq_forced_thread_fn;
 	else
 		handler_fn = irq_thread_fn;
+
+	if (action->flags & IRQF_HIGHPRI)
+		current->flags |= PF_MEMALLOC;
 
 	sched_setscheduler(current, SCHED_FIFO, &param);
 	current->irq_thread = 1;
