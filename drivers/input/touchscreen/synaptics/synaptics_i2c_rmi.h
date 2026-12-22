@@ -23,6 +23,7 @@
 
 #define SYNAPTICS_RMI4_DRIVER_VERSION "DS5 1.0"
 #include <linux/device.h>
+#include <linux/rtmutex.h>
 #include <linux/i2c/synaptics_rmi.h>
 #include <linux/regulator/consumer.h>
 
@@ -1124,7 +1125,7 @@ struct synaptics_rmi4_data {
 
 	struct mutex rmi4_device_mutex;
 	struct mutex rmi4_reset_mutex;
-	struct mutex rmi4_io_ctrl_mutex;
+	struct rt_mutex rmi4_io_ctrl_mutex;
 	struct mutex rmi4_reflash_mutex;
 	struct timer_list f51_finger_timer;
 

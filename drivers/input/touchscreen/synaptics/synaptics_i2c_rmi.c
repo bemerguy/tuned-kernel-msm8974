@@ -1311,7 +1311,7 @@ static int synaptics_rmi4_i2c_read(struct synaptics_rmi4_data *rmi4_data,
 
 	buf = addr & MASK_8BIT;
 
-	mutex_lock(&(rmi4_data->rmi4_io_ctrl_mutex));
+	rt_mutex_lock(&(rmi4_data->rmi4_io_ctrl_mutex));
 
 	if (rmi4_data->touch_stopped) {
 		dev_err(&rmi4_data->i2c_client->dev, "%s: Sensor stopped\n",
@@ -1341,7 +1341,7 @@ static int synaptics_rmi4_i2c_read(struct synaptics_rmi4_data *rmi4_data,
 		retval = -EIO;
 	}
 exit:
-	mutex_unlock(&(rmi4_data->rmi4_io_ctrl_mutex));
+	rt_mutex_unlock(&(rmi4_data->rmi4_io_ctrl_mutex));
 
 	return retval;
 }
@@ -1371,7 +1371,7 @@ static int synaptics_rmi4_i2c_write(struct synaptics_rmi4_data *rmi4_data,
 		}
 	};
 
-	mutex_lock(&(rmi4_data->rmi4_io_ctrl_mutex));
+	rt_mutex_lock(&(rmi4_data->rmi4_io_ctrl_mutex));
 
 	if (rmi4_data->touch_stopped) {
 		dev_err(&rmi4_data->i2c_client->dev, "%s: Sensor stopped\n",
@@ -1405,7 +1405,7 @@ static int synaptics_rmi4_i2c_write(struct synaptics_rmi4_data *rmi4_data,
 		retval = -EIO;
 	}
 exit:
-	mutex_unlock(&(rmi4_data->rmi4_io_ctrl_mutex));
+	rt_mutex_unlock(&(rmi4_data->rmi4_io_ctrl_mutex));
 
 	return retval;
 }
@@ -2439,11 +2439,11 @@ int synaptics_rmi4_irq_enable(struct synaptics_rmi4_data *rmi4_data,
 
 		if (rmi4_data->dt_data->extra_config[3])
 		retval = request_threaded_irq(rmi4_data->irq, NULL,
-				synaptics_rmi4_irq, TSP_IRQ_TYPE_LEVEL, 
+				synaptics_rmi4_irq, TSP_IRQ_TYPE_LEVEL | IRQF_HIGHPRI,
 				DRIVER_NAME, rmi4_data);
 		else
 			retval = request_threaded_irq(rmi4_data->irq, NULL,
-				synaptics_rmi4_irq, TSP_IRQ_TYPE_EDGE, 
+				synaptics_rmi4_irq, TSP_IRQ_TYPE_EDGE | IRQF_HIGHPRI,
 				DRIVER_NAME, rmi4_data);
 
 		if (retval < 0) {
@@ -5243,7 +5243,7 @@ static int __devinit synaptics_rmi4_probe(struct i2c_client *client,
 	rmi4_data->lcd_id = 0x00;
 #endif
 
-	mutex_init(&(rmi4_data->rmi4_io_ctrl_mutex));
+	rt_mutex_init(&(rmi4_data->rmi4_io_ctrl_mutex));
 	mutex_init(&(rmi4_data->rmi4_reset_mutex));
 	mutex_init(&(rmi4_data->rmi4_reflash_mutex));
 	mutex_init(&(rmi4_data->rmi4_device_mutex));
@@ -5443,7 +5443,7 @@ err_get_tsp_booster:
 err_get_regulator:
 	kfree(rmi4_data->supplies);
 err_mem_regulator:
-	mutex_destroy(&(rmi4_data->rmi4_io_ctrl_mutex));
+	rt_mutex_destroy(&(rmi4_data->rmi4_io_ctrl_mutex));
 	mutex_destroy(&(rmi4_data->rmi4_reset_mutex));
 	mutex_destroy(&(rmi4_data->rmi4_reflash_mutex));
 	mutex_destroy(&(rmi4_data->rmi4_device_mutex));
@@ -5517,7 +5517,7 @@ static int __devexit synaptics_rmi4_remove(struct i2c_client *client)
 
 	kfree(rmi4_data->supplies);
 
-	mutex_destroy(&(rmi4_data->rmi4_io_ctrl_mutex));
+	rt_mutex_destroy(&(rmi4_data->rmi4_io_ctrl_mutex));
 	mutex_destroy(&(rmi4_data->rmi4_reset_mutex));
 	mutex_destroy(&(rmi4_data->rmi4_reflash_mutex));
 	mutex_destroy(&(rmi4_data->rmi4_device_mutex));
