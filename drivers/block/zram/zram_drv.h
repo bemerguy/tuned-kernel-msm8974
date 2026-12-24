@@ -68,17 +68,34 @@ enum zram_pageflags {
 	/* Page consists entirely of the same element */
 	ZRAM_SAME = ZRAM_FLAG_SHIFT,
 	ZRAM_ACCESS,	/* page is now accessed */
+	ZRAM_SHARED,	/* object is shared, see struct zram_shared */
 
 	__NR_ZRAM_PAGEFLAGS,
 };
 
 /*-- Data structures */
 
+/* zsmalloc object referenced by more than one identical disk page */
+struct zram_shared {
+	unsigned long handle;
+	atomic_t refcount;
+};
+
+/*
+ * Remembers the last disk page written with a given content hash. It is only
+ * a hint: it may be stale or overwritten, so a match is always verified.
+ */
+struct zram_dedup_hint {
+	u32 checksum;
+	u32 index;
+};
+
 /* Allocated for each disk page */
 struct zram_table_entry {
 	union {
 		unsigned long handle;
 		unsigned long element;
+		struct zram_shared *shared;
 	};
 	unsigned long value;
 };
@@ -93,6 +110,7 @@ struct zram_stats {
 	atomic64_t invalid_io;	/* non-page-aligned I/O requests */
 	atomic64_t notify_free;	/* no. of swap slot free notifications */
 	atomic64_t zero_pages;		/* no. of zero filled pages */
+	atomic64_t dup_data_size;	/* compressed size saved by sharing */
 	atomic64_t pages_stored;	/* no. of pages currently stored */
 	atomic_long_t max_used_pages;	/* no. of maximum pages stored */
 };
@@ -100,6 +118,8 @@ struct zram_stats {
 struct zram_meta {
 	struct zram_table_entry *table;
 	struct zs_pool *mem_pool;
+	struct zram_dedup_hint *hints;
+	unsigned int hint_bits;
 };
 
 struct zram {

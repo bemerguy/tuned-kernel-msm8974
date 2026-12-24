@@ -30,12 +30,16 @@
 #include <linux/err.h>
 #include <linux/sched.h>
 #include <linux/rcupdate.h>
+#include <linux/hash.h>
+#include <linux/jhash.h>
+#include <linux/log2.h>
 
 #include "zram_drv.h"
 
 /* Globals */
 static int zram_major;
 static struct zram *zram_devices;
+static struct kmem_cache *zram_shared_cache;
 static const char *default_compressor = "lz4hc";
 
 /* Module params (documentation at end) */
@@ -354,6 +358,32 @@ static inline int valid_io_request(struct zram *zram,
 	return 1;
 }
 
+static inline unsigned long zram_get_handle(struct zram_meta *meta,
+					    size_t index)
+{
+	if (zram_test_flag(meta, index, ZRAM_SHARED))
+		return meta->table[index].shared->handle;
+	return meta->table[index].handle;
+}
+
+/* Drop this page's object, returns false if other pages still share it */
+static bool zram_put_object(struct zram_meta *meta, size_t index)
+{
+	unsigned long handle = zram_get_handle(meta, index);
+
+	if (zram_test_flag(meta, index, ZRAM_SHARED)) {
+		struct zram_shared *shared = meta->table[index].shared;
+
+		zram_clear_flag(meta, index, ZRAM_SHARED);
+		if (!atomic_dec_and_test(&shared->refcount))
+			return false;
+		kmem_cache_free(zram_shared_cache, shared);
+	}
+
+	zs_free(meta->mem_pool, handle);
+	return true;
+}
+
 static void zram_meta_free(struct zram_meta *meta, u64 disksize)
 {
 	size_t num_pages = disksize >> PAGE_SHIFT;
@@ -366,10 +396,11 @@ static void zram_meta_free(struct zram_meta *meta, u64 disksize)
 		if (!handle || zram_test_flag(meta, index, ZRAM_SAME))
 			continue;
 
-		zs_free(meta->mem_pool, handle);
+		zram_put_object(meta, index);
 	}
 
 	zs_destroy_pool(meta->mem_pool);
+	vfree(meta->hints);
 	vfree(meta->table);
 	kfree(meta);
 }
@@ -378,7 +409,7 @@ static struct zram_meta *zram_meta_alloc(int device_id, u64 disksize)
 {
 	size_t num_pages;
 	char pool_name[8];
-	struct zram_meta *meta = kmalloc(sizeof(*meta), GFP_KERNEL);
+	struct zram_meta *meta = kzalloc(sizeof(*meta), GFP_KERNEL);
 
 	if (!meta)
 		return NULL;
@@ -387,6 +418,14 @@ static struct zram_meta *zram_meta_alloc(int device_id, u64 disksize)
 	meta->table = vzalloc(num_pages * sizeof(*meta->table));
 	if (!meta->table) {
 		pr_err("Error allocating zram address table\n");
+		goto out_error;
+	}
+
+	/* one hint for every 4 to 8 disk pages finds nearly all duplicates */
+	meta->hint_bits = max(ilog2(num_pages), 3) - 2;
+	meta->hints = vzalloc(sizeof(*meta->hints) << meta->hint_bits);
+	if (!meta->hints) {
+		pr_err("Error allocating zram dedup hints\n");
 		goto out_error;
 	}
 
@@ -400,6 +439,7 @@ static struct zram_meta *zram_meta_alloc(int device_id, u64 disksize)
 	return meta;
 
 out_error:
+	vfree(meta->hints);
 	vfree(meta->table);
 	kfree(meta);
 	return NULL;
@@ -494,10 +534,10 @@ static void zram_free_page(struct zram *zram, size_t index)
 	if (unlikely(!handle))
 		return;
 
-	zs_free(meta->mem_pool, handle);
-
 	atomic64_sub(zram_get_obj_size(meta, index),
-			&zram->stats.compr_data_size);
+			zram_put_object(meta, index) ?
+			&zram->stats.compr_data_size :
+			&zram->stats.dup_data_size);
 	atomic64_dec(&zram->stats.pages_stored);
 
 	meta->table[index].handle = 0;
@@ -513,7 +553,7 @@ static int zram_decompress_page(struct zram *zram, char *mem, u32 index)
 	size_t size;
 
 	bit_spin_lock(ZRAM_ACCESS, &meta->table[index].value);
-	handle = meta->table[index].handle;
+	handle = zram_get_handle(meta, index);
 	size = zram_get_obj_size(meta, index);
 
 	if (zram_test_flag(meta, index, ZRAM_SAME) || !handle) {
@@ -608,6 +648,79 @@ static inline void update_used_max(struct zram *zram,
 	} while (old_max != cur_max);
 }
 
+/*
+ * Store the page at @index by sharing the object of an identical page already
+ * in zram. @buf is scratch space for the comparison. Returns false when there
+ * is no such page and the caller has to compress and store it.
+ */
+static bool zram_dedup_page(struct zram *zram, u32 index, const void *mem,
+			    void *buf)
+{
+	struct zram_meta *meta = zram->meta;
+	u32 checksum = jhash2(mem, PAGE_SIZE / sizeof(u32), 0);
+	struct zram_dedup_hint *hint;
+	struct zram_shared *shared = NULL;
+	unsigned long handle;
+	unsigned char *cmem;
+	size_t size;
+	bool same;
+	u32 dup;
+
+	hint = &meta->hints[hash_32(checksum, meta->hint_bits)];
+	dup = ACCESS_ONCE(hint->index);
+	same = ACCESS_ONCE(hint->checksum) == checksum && dup != index;
+	/* the page being written stays in zram for longer than the older one */
+	hint->checksum = checksum;
+	hint->index = index;
+	if (!same)
+		return false;
+
+	bit_spin_lock(ZRAM_ACCESS, &meta->table[dup].value);
+	if (zram_test_flag(meta, dup, ZRAM_SAME) || !meta->table[dup].handle)
+		goto unlock;
+
+	handle = zram_get_handle(meta, dup);
+	size = zram_get_obj_size(meta, dup);
+	cmem = zs_map_object(meta->mem_pool, handle, ZS_MM_RO);
+	if (size == PAGE_SIZE)
+		same = !memcmp(mem, cmem, PAGE_SIZE);
+	else
+		same = !zcomp_decompress(zram->comp, cmem, size, buf) &&
+			!memcmp(mem, buf, PAGE_SIZE);
+	zs_unmap_object(meta->mem_pool, handle);
+	if (!same)
+		goto unlock;
+
+	if (zram_test_flag(meta, dup, ZRAM_SHARED)) {
+		shared = meta->table[dup].shared;
+		atomic_inc(&shared->refcount);
+	} else {
+		shared = kmem_cache_alloc(zram_shared_cache,
+					  GFP_NOWAIT | __GFP_NOWARN);
+		if (!shared)
+			goto unlock;
+		shared->handle = handle;
+		atomic_set(&shared->refcount, 2);
+		meta->table[dup].shared = shared;
+		zram_set_flag(meta, dup, ZRAM_SHARED);
+	}
+unlock:
+	bit_spin_unlock(ZRAM_ACCESS, &meta->table[dup].value);
+	if (!shared)
+		return false;
+
+	bit_spin_lock(ZRAM_ACCESS, &meta->table[index].value);
+	zram_free_page(zram, index);
+	meta->table[index].shared = shared;
+	zram_set_flag(meta, index, ZRAM_SHARED);
+	zram_set_obj_size(meta, index, size);
+	bit_spin_unlock(ZRAM_ACCESS, &meta->table[index].value);
+
+	atomic64_add(size, &zram->stats.dup_data_size);
+	atomic64_inc(&zram->stats.pages_stored);
+	return true;
+}
+
 static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec, u32 index,
 			   int offset)
 {
@@ -667,6 +780,13 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec, u32 index,
 			ret = 0;
 			goto out;
 		}
+	}
+
+	if (zram_dedup_page(zram, index, uncmem, zstrm->buffer)) {
+		if (user_mem)
+			kunmap_atomic(user_mem);
+		ret = 0;
+		goto out;
 	}
 
 	ret = zcomp_compress(zram->comp, zstrm, uncmem, &clen);
@@ -1159,6 +1279,14 @@ ZRAM_ATTR_RO(notify_free);
 ZRAM_ATTR_RO(zero_pages);
 ZRAM_ATTR_RO(compr_data_size);
 
+static ssize_t dup_data_size_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%llu\n",
+		(u64)atomic64_read(&dev_to_zram(dev)->stats.dup_data_size));
+}
+static DEVICE_ATTR(dup_data_size, S_IRUGO, dup_data_size_show, NULL);
+
 static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_disksize.attr,
 	&dev_attr_initstate.attr,
@@ -1173,6 +1301,7 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_zero_pages.attr,
 	&dev_attr_orig_data_size.attr,
 	&dev_attr_compr_data_size.attr,
+	&dev_attr_dup_data_size.attr,
 	&dev_attr_mem_used_total.attr,
 	&dev_attr_mem_limit.attr,
 	&dev_attr_mem_used_max.attr,
@@ -1300,6 +1429,7 @@ static void destroy_devices(unsigned int nr)
 
 	kfree(zram_devices);
 	unregister_blkdev(zram_major, "zram");
+	kmem_cache_destroy(zram_shared_cache);
 	pr_info("Destroyed %u device(s)\n", nr);
 }
 
@@ -1313,9 +1443,14 @@ static int __init zram_init(void)
 		return -EINVAL;
 	}
 
+	zram_shared_cache = KMEM_CACHE(zram_shared, 0);
+	if (!zram_shared_cache)
+		return -ENOMEM;
+
 	zram_major = register_blkdev(0, "zram");
 	if (zram_major <= 0) {
 		pr_warn("Unable to get major number\n");
+		kmem_cache_destroy(zram_shared_cache);
 		return -EBUSY;
 	}
 
@@ -1323,6 +1458,7 @@ static int __init zram_init(void)
 	zram_devices = kzalloc(num_devices * sizeof(struct zram), GFP_KERNEL);
 	if (!zram_devices) {
 		unregister_blkdev(zram_major, "zram");
+		kmem_cache_destroy(zram_shared_cache);
 		return -ENOMEM;
 	}
 
